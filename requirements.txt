@@ -4,7 +4,8 @@ djangorestframework-simplejwt
 django-cloudinary-storage
 cloudinary
 Pillow
-django-rest-framework-role-filters
+djangorestframework-role-filters
+django-redis
 asgiref
 sqlparse
 tzdata
