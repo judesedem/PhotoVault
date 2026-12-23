@@ -3,10 +3,10 @@
 Run with: python manage.py test --settings=photoVault.test_settings
 """
 from io import BytesIO
-from unittest import expectedFailure, mock
+from unittest import mock
 
 from cloudinary_storage.storage import MediaCloudinaryStorage
-from django.core.cache import cache
+from django.core.cache import caches
 from django.core.files.uploadedfile import SimpleUploadedFile
 from PIL import Image
 from rest_framework import status
@@ -25,8 +25,9 @@ def image_file():
 
 class VaultTestCase(APITestCase):
     def setUp(self):
-        cache.clear()  # responses and throttle counts are both cached
-        self.addCleanup(cache.clear)
+        for alias in ("default", "photos"):  # throttle counts and responses
+            caches[alias].clear()
+            self.addCleanup(caches[alias].clear)
         for method, value in (("_save", "Photos/test.png"),
                               ("url", "https://example.com/test.png")):
             patcher = mock.patch.object(
@@ -209,39 +210,87 @@ class AllUsersTests(VaultTestCase):
         self.assertEqual(len(response.data), 3)
 
 
-class KnownBugTests(VaultTestCase):
-    """Correct behaviour the API does not have yet.
-
-    Remove @expectedFailure from a test once its bug is fixed.
-    """
+class PhotoRegressionTests(VaultTestCase):
+    """Bugs that were fixed once and should stay fixed."""
 
     def setUp(self):
         super().setUp()
         self.photo = self.make_photo(self.owner)
-        self.client.raise_request_exception = False
+        self.path = f"/api/photo/{self.photo.pk}/"
 
-    @expectedFailure
     def test_owner_can_move_a_photo_to_another_album(self):
         self.log_in(self.owner)
-        response = self.client.put(
-            f"/api/photo/{self.photo.pk}/", {"album": "New album"})
+        response = self.client.put(self.path, {"album": "New album"})
         self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.photo.refresh_from_db()
+        self.assertEqual(self.photo.album.album, "New album")
 
-    @expectedFailure
-    def test_photo_page_without_login_is_not_a_server_error(self):
-        response = self.client.get(f"/api/photo/{self.photo.pk}/")
-        self.assertLess(response.status_code, 500)
+    def test_photo_page_needs_a_login(self):
+        response = self.client.get(self.path)
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
 
-    @expectedFailure
-    def test_deleted_photo_disappears_immediately(self):
-        self.log_in(self.owner)
-        self.client.get(f"/api/photo/{self.photo.pk}/")
-        self.client.delete(f"/api/photo/{self.photo.pk}/")
-        response = self.client.get(f"/api/photo/{self.photo.pk}/")
-        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
-
-    @expectedFailure
-    def test_public_photo_can_be_opened_by_another_user(self):
+    def test_public_photo_is_read_only_for_other_users(self):
         self.log_in(self.other)
-        response = self.client.get(f"/api/photo/{self.photo.pk}/")
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            self.client.get(self.path).status_code, status.HTTP_200_OK)
+        for method in ("put", "delete"):
+            with self.subTest(method=method):
+                response = getattr(self.client, method)(
+                    self.path, {"title": "Hacked"})
+                self.assertEqual(
+                    response.status_code, status.HTTP_404_NOT_FOUND)
+        self.photo.refresh_from_db()
+        self.assertEqual(self.photo.title, "Photo")
+
+    def test_staff_can_view_but_not_change_a_private_photo(self):
+        private = self.make_photo(self.owner, is_public=False)
+        self.log_in(self.make_user("boss", is_staff=True))
+        path = f"/api/photo/{private.pk}/"
+        self.assertEqual(self.client.get(path).status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            self.client.delete(path).status_code, status.HTTP_404_NOT_FOUND)
+
+
+class CachingTests(VaultTestCase):
+    def setUp(self):
+        super().setUp()
+        self.photo = self.make_photo(self.owner)
+        self.path = f"/api/photo/{self.photo.pk}/"
+
+    def test_repeat_requests_are_served_from_the_cache(self):
+        self.log_in(self.owner)
+        self.client.get(self.path)
+        # update() sends no signal, so only a cached response keeps the title
+        PhotoVault.objects.update(title="Changed")
+        self.assertEqual(self.client.get(self.path).data["title"], "Photo")
+
+    def test_browsers_are_told_to_recheck(self):
+        self.log_in(self.owner)
+        header = self.client.get(self.path)["Cache-Control"]
+        self.assertIn("no-cache", header)
+        self.assertIn("max-age=0", header)
+
+    def test_changes_show_immediately(self):
+        self.log_in(self.owner)
+        self.client.get(self.path)
+        self.client.put(self.path, {"title": "New"})
+        self.assertEqual(self.client.get(self.path).data["title"], "New")
+        self.client.delete(self.path)
+        self.assertEqual(
+            self.client.get(self.path).status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_photo_made_private_disappears_for_others(self):
+        self.log_in(self.other)
+        self.client.get(self.path)
+        self.photo.is_public = False
+        self.photo.save()
+        self.assertEqual(
+            self.client.get(self.path).status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_changing_a_photo_does_not_reset_throttling(self):
+        self.log_in(self.owner)
+        for _ in range(10):
+            self.client.put(self.path, {"title": "New"})
+        response = self.client.put(self.path, {"title": "New"})
+        self.assertEqual(
+            response.status_code, status.HTTP_429_TOO_MANY_REQUESTS)

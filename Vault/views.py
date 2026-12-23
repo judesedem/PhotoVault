@@ -1,13 +1,12 @@
 from django.utils.decorators import method_decorator
-from django.views.decorators.cache import cache_page
-from django.views.decorators.vary import vary_on_headers
 from django.contrib.auth import authenticate
+from django.db.models import Q
 
 from rest_framework import status, viewsets, generics
 from rest_framework.views import APIView
 from rest_framework.generics import CreateAPIView
 from rest_framework.response import Response
-from rest_framework.permissions import AllowAny, IsAuthenticated, IsAdminUser
+from rest_framework.permissions import AllowAny, IsAuthenticated, IsAdminUser, SAFE_METHODS
 from rest_framework.throttling import UserRateThrottle
 
 from rest_framework_simplejwt.views import TokenObtainPairView
@@ -15,6 +14,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_role_filters.viewsets import RoleFilterModelViewSet
 
+from .caching import cache_photos
 from .models import User, PhotoVault
 from .serializers import SignupSerializer, LoginSerializer, PhotoSerializer, UserSerializer, MyTokenObtainPairSerializer
 from .throttle import PhotoRequestThrottle
@@ -103,25 +103,30 @@ class PhotoView(APIView):
             return Response(serializer.data, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
     
-    @method_decorator(cache_page(60 * 15))
-    @method_decorator(vary_on_headers("Authorization"))
+    @method_decorator(cache_photos(60 * 15))
     def get(self,request):
         photos=PhotoVault.objects.filter(user=request.user)
         serializer=PhotoSerializer(photos,many=True)
         return Response(serializer.data)
     
 class PhotoDetailView(APIView):
-    permission_classes=[IsOwnerorReadOnly]
+    permission_classes=[IsAuthenticated,IsOwnerorReadOnly]
     throttle_scope='photo'
 
+    def get_queryset(self):
+        #Owners can do anything with their photos, others can only view
+        #public ones, and admins can view every photo
+        user=self.request.user
+        if self.request.method not in SAFE_METHODS:
+            return PhotoVault.objects.filter(user=user)
+        if user.is_staff:
+            return PhotoVault.objects.all()
+        return PhotoVault.objects.filter(Q(user=user)|Q(is_public=True))
+
     def get_object(self,pk):
-        try:
-            return PhotoVault.objects.get(pk=pk, user=self.request.user)
-        
-        except PhotoVault.DoesNotExist:
-            return None
-    @method_decorator(cache_page(60 * 60 * 2))
-    @method_decorator(vary_on_headers("Authorization"))
+        return self.get_queryset().filter(pk=pk).first()
+
+    @method_decorator(cache_photos(60 * 60 * 2))
     def get(self,request,pk):
         photo=self.get_object(pk)
         if not photo:
@@ -163,8 +168,7 @@ class AllPublicPhotosView(APIView):
     permission_classes = [IsAuthenticated]   
     throttle_scope='photo'
     
-    @method_decorator(cache_page(60 * 15))
-    @method_decorator(vary_on_headers('Authorization'))
+    @method_decorator(cache_photos(60 * 15))
     def get(self, request):
         photo=PhotoVault.objects.filter(is_public=True)
         if not photo.exists():
@@ -177,8 +181,7 @@ class MyPublicPhotosView(APIView):
     permission_classes = [IsAuthenticated]   
     throttle_scope='photo'
     
-    @method_decorator(cache_page(60 * 15))
-    @method_decorator(vary_on_headers('Authorization'))
+    @method_decorator(cache_photos(60 * 15))
     def get(self, request):
         photo=PhotoVault.objects.filter(is_public=True,user=request.user)
         if not photo.exists():
@@ -190,8 +193,7 @@ class AllPrivatePhotosView(APIView):
     permission_classes = [IsAuthenticated]
     throttle_scope = 'photo'
     
-    @method_decorator(cache_page(60 * 15))
-    @method_decorator(vary_on_headers('Authorization'))
+    @method_decorator(cache_photos(60 * 15))
     def get(self, request):
         
         photos = PhotoVault.objects.filter(

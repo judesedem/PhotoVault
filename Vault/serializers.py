@@ -82,6 +82,11 @@ class PhotoSerializer(serializers.ModelSerializer):
         album, _ = Album.objects.get_or_create(album=album) 
         photo = PhotoVault.objects.create(album=album, **validated_data) 
         return photo      
+
+    def update(self, instance, validated_data):
+        if 'album' in validated_data:
+            validated_data['album'], _ = Album.objects.get_or_create(album=validated_data['album'])
+        return super().update(instance, validated_data)
        
 class AlbumSerializer(serializers.ModelSerializer):
     album_name=serializers.CharField()
