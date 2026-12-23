@@ -6,6 +6,7 @@ cloudinary
 Pillow
 djangorestframework-role-filters
 django-redis
+mysqlclient
 asgiref
 sqlparse
 tzdata
